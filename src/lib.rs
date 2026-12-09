@@ -938,6 +938,31 @@ export!(MdxParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        MdxParser::process(source.to_string(), "mdx".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        MdxParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("doc.mdx", "", "mdx"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "mdx",
+        language_ids: ["mdx"],
+        samples: [
+            &MdxParser::example("mdx".to_string()).old,
+            &MdxParser::example("mdx".to_string()).new,
+        ],
+        exported_grammar_id: MdxParser::grammar_id,
+        exported_language_ids: MdxParser::language_ids,
+    }
     use crate::exports::intentdiff::plugin::parser::Guest;
     use intentumdiff_plugin_sdk::testing as t;
 
