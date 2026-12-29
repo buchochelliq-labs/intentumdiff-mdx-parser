@@ -719,6 +719,88 @@ fn import_bindings<'a>(line: &'a str) -> Vec<(String, &'a str)> {
     bindings
 }
 
+/// Where a row of YAML stands in a value that goes on over several rows. There a `#` is text.
+#[derive(Default)]
+struct YamlValue {
+    /// The indent of the text of a `|` or `>` block, and whether its first row was already read.
+    block: Option<(usize, bool)>,
+    quote: Option<char>,
+    /// Whether the last row read is inside such a value.
+    goes_on: bool,
+}
+
+impl YamlValue {
+    /// Whether *line* holds anything: `false` for a comment. Rows are read in order.
+    fn holds(&mut self, line: &str) -> bool {
+        let text = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if let Some((least, known)) = self.block {
+            self.goes_on = text.is_empty() || indent >= least;
+            if self.goes_on {
+                if !text.is_empty() && !known {
+                    self.block = Some((indent, true));
+                }
+                return true;
+            }
+            self.block = None;
+        }
+        self.goes_on = self.quote.is_some();
+        if !self.goes_on && text.starts_with('#') {
+            return false;
+        }
+        let code = &line[..self.code_end(line)];
+        if self.quote.is_none() {
+            self.block = block_of_text(code);
+        }
+        true
+    }
+
+    /// The end of the row without a comment behind its value. Keeps the quote that stays open.
+    fn code_end(&mut self, line: &str) -> usize {
+        let mut before = ' ';
+        let mut chars = line.char_indices();
+        while let Some((at, c)) = chars.next() {
+            match self.quote {
+                Some('"') if c == '\\' => {
+                    chars.next();
+                }
+                Some(open) if c == open => self.quote = None,
+                Some(_) => {}
+                None if c == '#' && before.is_whitespace() => return at,
+                // `don't` holds no quote.
+                None if matches!(c, '"' | '\'') && (before.is_whitespace() || "[{,:'".contains(before)) => {
+                    self.quote = Some(c);
+                }
+                None => {}
+            }
+            before = c;
+        }
+        line.len()
+    }
+}
+
+/// The least indent of the text below when *code* ends in the head of a block of text, as in
+/// `key: |`, `- >-` or `key: |2`, and whether that indent is exact.
+fn block_of_text(code: &str) -> Option<(usize, bool)> {
+    let code = code.trim_end();
+    let head = code.split_whitespace().next_back()?;
+    let signs = head.strip_prefix(['|', '>'])?;
+    if !signs.chars().all(|c| matches!(c, '+' | '-' | '1'..='9')) {
+        return None;
+    }
+    // The key, or the last `-` of the item, that the text belongs to
+    let mut rest = code.trim_start();
+    let mut parent = code.len() - rest.len();
+    while let Some(item) = rest.strip_prefix("- ").map(str::trim_start).filter(|item| *item != head) {
+        parent += rest.len() - item.len();
+        rest = item;
+    }
+    match signs.chars().find_map(|c| c.to_digit(10)) {
+        Some(indent) => Some((parent + indent as usize, true)),
+        None => Some((parent + 1, false)),
+    }
+}
+
 /// The front matter of a file and the row of its closing `---`. Without that row, a first line
 /// `---` is a thematic break and the file is ordinary content.
 fn front_matter(source: &str, id: &str) -> Option<(SemanticNode, usize)> {
@@ -727,26 +809,34 @@ fn front_matter(source: &str, id: &str) -> Option<(SemanticNode, usize)> {
         return None;
     }
     let close = 1 + lines[1..].iter().position(|line| line.trim() == "---")?;
-    // First and last row of each entry. A comment outside of an entry says nothing.
-    let mut entries: Vec<(usize, usize)> = Vec::new();
+    // The rows of each entry. A row that is a comment says nothing.
+    let mut entries: Vec<Vec<usize>> = Vec::new();
+    let mut value = YamlValue::default();
     for (row, line) in lines.iter().enumerate().take(close).skip(1) {
-        let text = line.trim();
-        if text.is_empty() || text.starts_with('#') {
+        if !value.holds(line) {
             continue;
         }
         // An item of a list may stand under its key without an indent.
-        let belongs = line.starts_with([' ', '\t', '-']) && !entries.is_empty();
+        let belongs = value.goes_on || line.is_empty() || line.starts_with([' ', '\t', '-']);
         match entries.last_mut() {
-            Some(last) if belongs => last.1 = row,
-            _ => entries.push((row, row)),
+            Some(rows) if belongs => rows.push(row),
+            _ if line.trim().is_empty() => {}
+            _ => entries.push(vec![row]),
+        }
+    }
+    // Blank rows between two entries belong to neither.
+    for rows in &mut entries {
+        while rows.last().is_some_and(|row| lines[*row].trim().is_empty()) {
+            rows.pop();
         }
     }
     let children = entries
         .into_iter()
         .enumerate()
-        .map(|(i, (from, to))| {
+        .map(|(i, rows)| {
+            let (from, to) = (rows[0], rows[rows.len() - 1]);
             // Blank and indented lines of a block of text are part of its value.
-            let rows = lines[from..=to].iter().map(|line| line.trim_end());
+            let rows = rows.iter().map(|row| lines[*row].trim_end());
             let label = rows.collect::<Vec<_>>().join("\n");
             let mut entry = leaf(&format!("{id}.{i}"), "metadata_entry", label.trim(), from as u32);
             entry.position.end_line = to as u32;
@@ -1033,6 +1123,38 @@ mod tests {
 
     /// Front matter was left out of the tree, so an edit of `slug`, `date` or `draft` was
     /// reviewed as no change at all.
+    /// A `#` in a block of text or a string is text, and elsewhere a comment.
+    #[test]
+    fn a_hash_in_front_matter_is_text_only_inside_a_value() {
+        let labels = |body: &str| -> Vec<String> {
+            let entries = front_matter_entries(&format!("---\n{body}\n---\n# H\n"));
+            entries.into_iter().map(|(label, ..)| label).collect()
+        };
+        for value in [
+            "text: |\n  # one\nnext: 1",
+            "text: >- # why\n\n  # one\nnext: 1",
+            "text: |2\n    a\n  # one\nnext: 1",
+            "list:\n  - |\n   # one\nnext: 1",
+            "list:\n- text: |\n    # one\nnext: 1",
+            "text: \"a\n  # one\n  b\"\nnext: 1",
+        ] {
+            let found = labels(value);
+            assert_eq!(found.len(), 2, "{value}");
+            assert!(found[0].contains("# one"), "{value}: {found:?}");
+            assert_ne!(found, labels(&value.replace("one", "two")), "{value}");
+        }
+        for comment in [
+            "settings:\n  # one\n  draft: true",
+            "a: don't\n  # one\nb: 1",
+            "a: |\n    text\n  # one\nb: 1",
+            "a: 'x'\n# one\nb: 1",
+            "a: 1 # 'x\n# one\nb: 1",
+        ] {
+            assert!(!labels(comment).concat().contains("one"), "{comment}");
+        }
+        assert_eq!(labels("settings:\n  # one\n  draft: true"), ["settings:\n  draft: true"]);
+    }
+
     #[test]
     fn front_matter_is_read_by_its_top_level_keys() {
         let source = "---\ntitle: A\n# note\ntags:\n  - x\n- y\n\ntext: |\n  a\n\n  b\ndraft: true\n---\n# H\n";
