@@ -8,6 +8,9 @@
 //! Semantic node types produced:
 //!
 //!   document             — root node
+//!   front_matter         — the `---` block at the top of the file, with one
+//!                          `metadata_entry` for each top-level key (label = its
+//!                          text, with the lines that belong to it)
 //!   import_statement     — `import Foo from './Foo'` (label = module path)
 //!   component_definition — `export function Foo` / `export const Foo = () =>`
 //!                          (label = component name)
@@ -716,6 +719,47 @@ fn import_bindings<'a>(line: &'a str) -> Vec<(String, &'a str)> {
     bindings
 }
 
+/// The front matter of a file and the row of its closing `---`. Without that row, a first line
+/// `---` is a thematic break and the file is ordinary content.
+fn front_matter(source: &str, id: &str) -> Option<(SemanticNode, usize)> {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.first()?.trim() != "---" {
+        return None;
+    }
+    let close = 1 + lines[1..].iter().position(|line| line.trim() == "---")?;
+    // First and last row of each entry. A comment outside of an entry says nothing.
+    let mut entries: Vec<(usize, usize)> = Vec::new();
+    for (row, line) in lines.iter().enumerate().take(close).skip(1) {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        // An item of a list may stand under its key without an indent.
+        let belongs = line.starts_with([' ', '\t', '-']) && !entries.is_empty();
+        match entries.last_mut() {
+            Some(last) if belongs => last.1 = row,
+            _ => entries.push((row, row)),
+        }
+    }
+    let children = entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, (from, to))| {
+            // Blank and indented lines of a block of text are part of its value.
+            let rows = lines[from..=to].iter().map(|line| line.trim_end());
+            let label = rows.collect::<Vec<_>>().join("\n");
+            let mut entry = leaf(&format!("{id}.{i}"), "metadata_entry", label.trim(), from as u32);
+            entry.position.end_line = to as u32;
+            entry.position.end_col = lines[to].trim_end().len() as u32;
+            entry
+        })
+        .collect();
+    let mut block = node(id, "front_matter", "front matter", 0, children);
+    block.position.end_line = close as u32;
+    block.position.end_col = lines[close].trim_end().len() as u32;
+    Some((block, close))
+}
+
 // ---------------------------------------------------------------------------
 // Main parse
 // ---------------------------------------------------------------------------
@@ -729,10 +773,14 @@ fn parse_mdx(source: &str) -> String {
     let mut code_lang = String::new();
     let mut code_start_line: u32 = 0;
     let mut jsx_stack: Vec<(String, usize)> = Vec::new();
-    let mut in_frontmatter = false;
-    let mut frontmatter_done = false;
+    let mut first_line = 0;
+    if let Some((block, close)) = front_matter(source, "0.0") {
+        children.push(block);
+        id_counter = 1;
+        first_line = close + 1;
+    }
 
-    for (line_idx, line) in source.lines().enumerate() {
+    for (line_idx, line) in source.lines().enumerate().skip(first_line) {
         let lineno = line_idx as u32;
         let trimmed = line.trim();
 
@@ -747,19 +795,6 @@ fn parse_mdx(source: &str) -> String {
                 &mut id_counter,
             ) {
                 return serde_json::json!({"error": error}).to_string();
-            }
-            continue;
-        }
-
-        // --- YAML frontmatter (--- ... ---) ---
-        if !frontmatter_done && lineno == 0 && trimmed == "---" {
-            in_frontmatter = true;
-            continue;
-        }
-        if in_frontmatter {
-            if trimmed == "---" {
-                in_frontmatter = false;
-                frontmatter_done = true;
             }
             continue;
         }
@@ -979,6 +1014,52 @@ mod tests {
         assert_eq!(card["children"][0]["position"]["start_col"], 9);
         assert_eq!(card["children"][0]["position"]["end_line"], 1);
         assert_eq!(card["children"][0]["position"]["end_col"], 2);
+    }
+
+    fn front_matter_entries(source: &str) -> Vec<(String, u64, u64)> {
+        let tree: serde_json::Value = serde_json::from_str(&parse_mdx(source)).unwrap();
+        assert!(tree.get("error").is_none(), "{tree}");
+        let block = &tree["children"][0];
+        assert_eq!(block["node_type"], "front_matter", "{tree}");
+        let entries = block["children"].as_array().unwrap().iter();
+        entries
+            .map(|entry| {
+                let at = &entry["position"];
+                let label = entry["label"].as_str().unwrap().to_string();
+                (label, at["start_line"].as_u64().unwrap(), at["end_line"].as_u64().unwrap())
+            })
+            .collect()
+    }
+
+    /// Front matter was left out of the tree, so an edit of `slug`, `date` or `draft` was
+    /// reviewed as no change at all.
+    #[test]
+    fn front_matter_is_read_by_its_top_level_keys() {
+        let source = "---\ntitle: A\n# note\ntags:\n  - x\n- y\n\ntext: |\n  a\n\n  b\ndraft: true\n---\n# H\n";
+        let entry = |label: &str, from, to| (label.to_string(), from, to);
+        assert_eq!(
+            front_matter_entries(source),
+            [
+                entry("title: A", 1, 1),
+                entry("tags:\n  - x\n- y", 3, 5),
+                entry("text: |\n  a\n\n  b", 7, 10),
+                entry("draft: true", 11, 11),
+            ]
+        );
+        let hash = |source: &str| {
+            serde_json::from_str::<serde_json::Value>(&parse_mdx(source)).unwrap()["structural_hash"].clone()
+        };
+        assert_ne!(hash(source), hash(&source.replace("true", "false")));
+        assert_eq!(hash(source), hash(&source.replace("# note", "# other")));
+        assert_eq!(front_matter_entries("---\n---\n# H\n"), []);
+    }
+
+    /// `---` with no second one is a line across the page. Everything below it was dropped.
+    #[test]
+    fn a_thematic_break_on_the_first_line_does_not_hide_the_document() {
+        let tree: serde_json::Value = serde_json::from_str(&parse_mdx("---\n\n# Title\n\ntext\n")).unwrap();
+        let kinds: Vec<_> = tree["children"].as_array().unwrap().iter().map(|n| n["node_type"].clone()).collect();
+        assert_eq!(kinds, ["paragraph", "section", "paragraph"], "{tree}");
     }
 
     #[test]
